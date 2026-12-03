@@ -205,9 +205,6 @@ def run_trf_on_insertions(args):
                             rep_units  = rep_length // motif_length
                             purity       = float(repeat.identity)/100
 
-                            # if variant.POS == 10454:
-                            #     print(variant)
-
                             trf_repeats.append({
                                         'chrom': variant.CHROM,
                                         'ins_coord': variant.POS,

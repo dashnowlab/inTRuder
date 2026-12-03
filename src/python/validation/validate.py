@@ -161,7 +161,7 @@ def split_validation_by_sample(path: Path | str, samples: set, out_dir: Path) ->
             out_dir, schema=reader.schema, format="parquet",
             partitioning=["sample"], partitioning_flavor="hive",
             existing_data_behavior="overwrite_or_ignore",
-            file_visitor=lambda written: print("files written:", next(files_written), flush=True),
+            file_visitor=lambda written: print("\rfiles written:", next(files_written), flush=True, end=""),
     )
     return len(list(out_dir.glob("sample=*")))
 
