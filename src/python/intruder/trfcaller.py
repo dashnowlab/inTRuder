@@ -1,129 +1,216 @@
-#! /usr/bin/env python3
-
-"""Calling tandem repeats inside the sequence of SV insertions.
-
-Runs pytrf's approximate tandem repeat finder (``ATRFinder``) over each inserted
-sequence and returns one row per repeat call. That table is what ``filter``
-quality-checks and what the novelty screen in ``catalog`` then compares against
-the reference catalogues.
-
-What it reads
--------------
-Only insertions: records with ``SVTYPE=INS``, an ``SVLEN`` INFO field and an ALT
-allele. Only the first ALT allele is used. If it begins with REF (the usual
-anchored-base form) that REF prefix is stripped, so only the inserted bases are
-searched. Records whose SVLEN falls outside ``min_sv_length``/``max_sv_length``
-are skipped. 
-
-Every sample is searched separately and, within a sample, every non-reference
-allele among the first two genotype entries. A homozygous-alt sample therefore
-runs the finder twice on the same sequence and contributes two identical rows.
-
-What it returns
----------------
-A DataFrame with one row per repeat call, and nothing written to disk:
-
-    chrom, ins_coord    where the insertion sits in the reference: the VCF CHROM
-                        and POS (POS is 1-based)
-    SVID                the VCF record ID
-    depth               ``"<DV>,<DR>"``: variant-supporting then
-                        reference-supporting read count for that sample
-    insert_size         SVLEN
-    sample, allele      the sample name and the genotype allele index
-    rep_start, rep_end  the repeat's position inside the inserted sequence
-                        (pytrf start - 1 and end - 1). These are offsets within
-                        the insertion, not reference coordinates, so they cannot
-                        be used to place the repeat in the genome
-    motif               the repeat unit pytrf reported
-    purity              pytrf's percent identity / 100, rounded to 3 places
-    motif_length        len(motif)
-    rep_length          rep_end - rep_start
-    rep_units           rep_length // motif_length
-
-Raises RuntimeError in CLI when no repeat is found.
-
-Parameters
-----------
-``run_trf_on_insertions`` takes the parsed ``args`` namespace and reads ``input``
-(the VCF), ``min_sv_length``, ``max_sv_length``, ``min_motif``, ``max_motif``,
-``min_identity``, ``min_rep_units``, ``min_rep_length`` and ``max_rep_length``.
-They reach pytrf as ``min_motif``, ``max_motif``, ``min_identity``,
-``min_seedrep``, ``min_seedlen`` and ``max_extend``. ``min_identity`` is a
-fraction (0.8) on the command line and is multiplied by 100 here, because pytrf
-takes a percentage.
-
-``suppress_pytrf_errors`` silences stdout and stderr at the file-descriptor
-level (``os.dup2`` onto ``/dev/null``), which also catches output written by
-compiled code, not just Python ``print`` calls.
-"""
 from __future__ import annotations
 
 import argparse
 import os
 import io
+import glob
+import itertools
+import shutil
+import subprocess
 import sys
-from contextlib import contextmanager
+import tempfile
 
-import pytrf
 from cyvcf2 import VCF
 from tqdm import tqdm
 import pandas as pd
 
 
+# Path to the TRF executable (name on PATH or absolute path)
+TRF_PATH = "trf-mod"
 
-@contextmanager
-def suppress_pytrf_errors():
+# Number of insertion variants per TRF call
+BATCH_SIZE = 1000
+
+
+def clean_sequence(reference_allele, sequence):
+    """Strip the leading reference allele; return None if there is nothing for TRF to scan."""
+    if reference_allele and sequence[:len(reference_allele)] == reference_allele:  # Get the inserted sequence
+        sequence = sequence[len(reference_allele):]
+
+    # Symbolic ALTs (e.g. <INS>) and empty sequences have nothing for TRF to scan
+    if not sequence or not set(sequence.upper()) <= set("ACGTN"):
+        return None
+
+    return sequence
+
+
+def iter_insertions(args):
     """
-    Suppress output from pytrf (stdout and stderr) within the context.
-    This is useful when calling functions that may produce unwanted output to the console.
-    Usage:
-        with suppress_pytrf_errors():
-            # code that calls pytrf functions
+    Stream insertion records from the VCF, one per (variant, distinct sequence).
+
+    Each record holds the ALT sequence plus every non-reference (sample, allele)
+    call that carries it. Calls with no usable sequence are skipped.
     """
-    # Save original file descriptors
-    original_stdout_fd = sys.stdout.fileno()
-    original_stderr_fd = sys.stderr.fileno()
+    vcf = VCF(args.input)
+    samples = vcf.samples
+    skipped_no_sequence = 0
 
-    # Duplicate original file descriptors so they can be restored later
-    save_stdout_fd = os.dup(original_stdout_fd)
-    save_stderr_fd = os.dup(original_stderr_fd)
+    for variant in vcf:
+        if not (variant.is_sv and variant.INFO.get("SVTYPE") == "INS"):
+            continue
 
-    # Open devnull
-    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        if variant.ALT is None or len(variant.ALT) == 0:
+            continue
 
-    # Flush standard Python buffers
-    sys.stdout.flush()
-    sys.stderr.flush()
+        LEN = variant.INFO.get("SVLEN")  # length of insertion
+        if LEN is None or LEN < args.min_sv_length or LEN > args.max_sv_length:
+            continue
 
-    # Overwrite original descriptors with devnull
-    os.dup2(devnull_fd, original_stdout_fd)
-    os.dup2(devnull_fd, original_stderr_fd)
+        try:
+            DPTH = variant.format('DV')
+        except KeyError:
+            DPTH = None
 
-    # Close the extra devnull handle
-    os.close(devnull_fd)
+        if DPTH is None:
+            raise ValueError(f"no DV FORMAT field at {variant.CHROM}:{variant.POS} in {args.input}")
 
-    try:
-        yield
-    finally:
-        # Flush again before restoring
-        sys.stdout.flush()
-        sys.stderr.flush()
+        calls_by_sequence = {}
+        for s, sample in enumerate(samples):
+            genotype = variant.genotypes[s]
+            for gt in set(genotype[:2]):  # loop over only unique alleles
+                if gt == 0 or gt == '.' or gt == -1: continue  # Skip reference alleles
 
-        # Restore original descriptors
-        os.dup2(save_stdout_fd, original_stdout_fd)
-        os.dup2(save_stderr_fd, original_stderr_fd)
+                # Allele gt is ALT[gt - 1]; skip indexes the record does not define
+                sequence = None
+                if gt - 1 < len(variant.ALT):
+                    sequence = clean_sequence(variant.REF, variant.ALT[gt - 1])
 
-        # Close duplicated handles
-        os.close(save_stdout_fd)
-        os.close(save_stderr_fd)
+                if sequence is None:
+                    skipped_no_sequence += 1
+                    continue
+
+                calls_by_sequence.setdefault(sequence, []).append({
+                    'sample': sample,
+                    'allele': gt,
+                    'depth': DPTH[s][0],
+                })
+
+        # Calls sharing a sequence share one TRF record
+        for sequence, calls in calls_by_sequence.items():
+            yield {
+                'seq': sequence,
+                'chrom': variant.CHROM,
+                'ins_coord': variant.POS,
+                'SVID': variant.ID,
+                'insert_size': LEN,
+                'calls': calls,
+            }
+
+    if skipped_no_sequence:
+        tqdm.write(f"[trf] skipped {skipped_no_sequence} sample calls with no usable insertion sequence", file=sys.stderr)
 
 
-def check_sniffles_surviver(vcf: VCF):
-    return not any(
-        header_line.info().get("HeaderType") == "FORMAT"
-        and header_line.info().get("ID") == "DV"
-        for header_line in vcf.header_iter()
-    )
+def iter_batches(records, batch_size):
+    """Lazily group a record stream into batches. Swap this out to change the batching strategy."""
+    iterator = iter(records)
+    while batch := list(itertools.islice(iterator, batch_size)):
+        yield batch
+
+
+def parse_trf_dat(dat_path):
+    """Parse a TRF .dat file into {sequence name: [repeat dicts]}."""
+    repeats_by_name = {}
+    current_name = None
+
+    with open(dat_path) as dat_file:
+        for line in dat_file:
+            fields = line.split()
+            if not fields:
+                continue
+
+            if fields[0] == "Sequence:":
+                if len(fields) < 2:
+                    raise ValueError(f"Sequence line with no name in {dat_path}: {line!r}")
+                current_name = fields[1]
+                repeats_by_name[current_name] = []
+
+            # Repeat lines start with the 1-based start coordinate
+            elif fields[0].isdigit() and current_name is not None:
+                repeats_by_name[current_name].append({
+                    'start': int(fields[0]),
+                    'end': int(fields[1]),
+                    'period': int(fields[2]),
+                    'copies': float(fields[3]),
+                    'consensus_length': int(fields[4]),
+                    'pct_match': int(fields[5]),
+                    'pct_indel': int(fields[6]),
+                    'score': int(fields[7]),
+                    'motif': fields[13],
+                })
+
+    return repeats_by_name
+
+
+def run_trf_batch(batch, params):
+    """Run TRF once on a batch of records. Returns one repeat list per record, in batch order."""
+    with tempfile.TemporaryDirectory() as work_dir:
+        fasta_path = os.path.join(work_dir, "batch.fa")
+
+        with open(fasta_path, "w") as fasta_file:
+            for index, record in enumerate(batch):
+                fasta_file.write(f">ins{index}\n{record['seq']}\n")
+
+        # -d: write .dat file, -h: skip HTML output. TRF writes into the working dir
+        command = [TRF_PATH, fasta_path, *map(str, params), "-d", "-h"]
+
+        # No check=True: TRF can return a non-zero exit code on success
+        result = subprocess.run(command, cwd=work_dir, capture_output=True, text=True)
+
+        # TRF writes a .dat file even when no repeats are found, so none means failure
+        dat_paths = glob.glob(os.path.join(work_dir, "batch.fa.*.dat"))
+        if not dat_paths:
+            raise RuntimeError(
+                f"TRF produced no .dat file (exit code {result.returncode}):\n{result.stderr}"
+            )
+
+        # On a parse failure, keep the batch files for inspection
+        try:
+            repeats_by_name = parse_trf_dat(dat_paths[0])
+        except Exception:
+            shutil.copytree(work_dir, "trf_debug_batch", dirs_exist_ok=True)
+            raise
+
+    return [repeats_by_name.get(f"ins{index}", []) for index in range(len(batch))]
+
+
+def iter_repeat_rows(args):
+    """Stream the VCF through TRF and yield one row per detected repeat call."""
+    # TRF positional params: match, mismatch, delta, PM, PI, minscore, maxperiod
+    trf_params = [args.match, args.mismatch, args.delta, args.pm, args.pi, args.minscore, args.maxperiod]
+
+    with tqdm(ncols=80, smoothing=0.1, unit=' insertions', desc="[trf] ") as progress:
+        for batch in iter_batches(iter_insertions(args), BATCH_SIZE):
+            repeats_per_record = run_trf_batch(batch, trf_params)
+            progress.update(len(batch))
+
+            for record, repeats in zip(batch, repeats_per_record):
+                for call in record['calls']:
+                    for repeat in repeats:
+                        rep_start = repeat['start'] - 1
+                        rep_end   = repeat['end'] - 1
+                        motif     = repeat['motif']
+                        motif_length = len(motif)
+
+                        rep_length = rep_end - rep_start
+                        rep_units  = rep_length // motif_length
+                        purity     = float(repeat['pct_match'])/100
+
+                        yield {
+                            'chrom': record['chrom'],
+                            'ins_coord': record['ins_coord'],
+                            'SVID': record['SVID'],
+                            'depth': call['depth'],
+                            'insert_size': record['insert_size'],
+                            'sample': call['sample'],
+                            'allele': call['allele'],
+                            'rep_start': rep_start,
+                            'rep_end': rep_end,
+                            'motif': motif,
+                            'purity': round(purity, 3),
+                            'motif_length': motif_length,
+                            'rep_length': rep_length,
+                            'rep_units': rep_units
+                        }
 
 
 def run_trf_on_insertions(args):
@@ -132,11 +219,9 @@ def run_trf_on_insertions(args):
 
     Args:
         args: Parsed command-line arguments. Attributes read: `input` (the VCF),
-            `min_sv_length`, `max_sv_length`, `min_motif`, `max_motif`,
-            `min_identity` (a 0-1 fraction), `min_rep_units`, `min_rep_length` and
-            `max_rep_length`. The VCF is expected to contain structural variant
-            records with `SVTYPE=INS`, an `SVLEN` INFO field, and `DR`/`DV` sample
-            FORMAT fields used to report read support.
+            `min_sv_length` and `max_sv_length`. The VCF is expected to contain
+            structural variant records with `SVTYPE=INS`, an `SVLEN` INFO field,
+            and a `DV` sample FORMAT field used to report read support.
 
     Returns:
         A DataFrame with one row per detected repeat call: chromosome, insertion
@@ -146,90 +231,7 @@ def run_trf_on_insertions(args):
         was found.
     """
 
-    # cols = ['chrom', 'ins_coord', 'SVID', 'depth', 
-    #         'insert_size', 'sample', 'allele', 'rep_start', 
-    #         'rep_end', 'motif', 'purity','motif_length', 
-    #         'rep_length', 'rep_units']
-     
-    rows = []
-    vcf = VCF(args.input)
-    # True if header does not define a FORMAT field with ID=DV
-    snff_srv = check_sniffles_surviver(vcf) 
-
-    samples = vcf.samples
-    for variant in tqdm(vcf, ncols=80, smoothing=0.1, unit=' variants', desc="[trf] "):
-        if variant.is_sv and variant.INFO.get("SVTYPE") == "INS":
-            ID    = variant.ID
-            REF   = variant.REF
-
-            if variant.ALT is None or len(variant.ALT) == 0:
-                continue
-
-            ALT   = variant.ALT[0]
-            if REF == ALT[:len(variant.REF)]:  # Get the inserted sequence
-                ALT = ALT[len(variant.REF):]
-        
-            DPTH    = variant.format('DR') if snff_srv else variant.format('DV')
-
-            if variant.INFO.get("SVLEN") is None:
-                continue
-
-            LEN   = variant.INFO.get("SVLEN")  # length of the insertion
-            if LEN < args.min_sv_length or LEN > args.max_sv_length:
-                continue
-
-            for s, sample in enumerate(samples):
-                genotype = variant.genotypes[s]
-                for gt in set(genotype[:2]): # loop over only unique alleles
-                    if gt == 0 or gt == '.' or gt == -1: continue  # Skip reference alleles
-
-                    var_depth = DPTH[s][1] if snff_srv else DPTH[s][0]
-                       
-                    n_trf = 0
-                    trf_repeats    = []
-
-                    with suppress_pytrf_errors():
-                        for repeat in pytrf.ATRFinder(sample, ALT, min_motif=args.min_motif,
-                                                                max_motif=args.max_motif,
-                                                                min_identity=args.min_identity * 100,
-                                                                min_seedrep=args.min_rep_units,
-                                                                min_seedlen=args.min_rep_length,
-                                                                max_extend=args.max_rep_length):
-
-                            rep_start = repeat.start - 1
-                            rep_end   = repeat.end - 1
-                            motif     = repeat.motif
-                            motif_length = len(motif)
-
-                            rep_length = rep_end - rep_start
-                            rep_units  = rep_length // motif_length
-                            purity       = float(repeat.identity)/100
-
-                            # if variant.POS == 10454:
-                            #     print(variant)
-
-                            trf_repeats.append({
-                                        'chrom': variant.CHROM,
-                                        'ins_coord': variant.POS,
-                                        'SVID': ID,
-                                        'depth': var_depth,
-                                        'insert_size': LEN,
-                                        'sample': sample,
-                                        'allele': gt,
-                                        'rep_start': rep_start,
-                                        'rep_end': rep_end,
-                                        'motif': motif,
-                                        'purity': round(purity, 3),
-                                        'motif_length': motif_length,
-                                        'rep_length': rep_length,
-                                        'rep_units': rep_units
-                                    })
-                            
-                            n_trf += 1
-
-                    for rep in trf_repeats:
-                        rows.append(rep)
-
+    rows = list(iter_repeat_rows(args))
 
     # create & return pandas df of trs
     if not rows:

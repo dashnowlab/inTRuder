@@ -29,6 +29,12 @@ from __future__ import annotations
 import argparse
 import sys
 
+# --------------------------------------------------------------------------- #
+# DEBUG 
+import tracemalloc
+import time
+# --------------------------------------------------------------------------- #
+
 import pandas as pd
 
 from .coords import to_external, to_internal
@@ -80,23 +86,22 @@ def _add_trf_args(parser: argparse.ArgumentParser) -> None:
         "--max-sv-length", type=int, default=10000, 
         help="Maximum length of structural variants to consider (default: 10000).")
     group.add_argument(
-        "--min-motif", type=int, default=1, 
-        help="Minimum motif length for TRF (default: 1).")
-    group.add_argument(
-        "--max-motif", type=int, default=500, 
-        help="Maximum motif length for TRF (default: 500).")
-    group.add_argument(
-        "--min-identity", type=float, default=0.8, 
-        help="Minimum identity as 0-1 fraction for TRF (default: 0.8).")
-    group.add_argument(
-        "--min-rep-units", type=int, default=3, 
-        help="Minimum repeat number for seed (default: 3).")
-    group.add_argument(
-        "--min-rep-length", type=int, default=10, 
-        help="Minimum length for seed in bp (default: 10).")
-    group.add_argument(
-        "--max-rep-length", type=int, default=10000, 
-        help="Maximum extension length in bp (default: 10000).")
+        "--trf-batch-size", type=int, default=500, 
+        help="Number of insertions passed to TRF in a given batch (default: 500).")
+    group.add_argument("--match", type=int, default=2,
+                    help="TRF match weight (default: %(default)s)")
+    group.add_argument("--mismatch", type=int, default=7,
+                        help="TRF mismatch penalty, given as a positive number (default: %(default)s)")
+    group.add_argument("--delta", type=int, default=7,
+                        help="TRF indel penalty, given as a positive number (default: %(default)s)")
+    group.add_argument("--pm", type=int, default=80, choices=[75, 80],
+                        help="TRF match probability, whole number (default: %(default)s)")
+    group.add_argument("--pi", type=int, default=10, choices=[10, 20],
+                        help="TRF indel probability, whole number (default: %(default)s)")
+    group.add_argument("--minscore", type=int, default=50,
+                        help="minimum alignment score for a repeat to be reported (default: %(default)s)")
+    group.add_argument("--maxperiod", type=int, default=500,
+                        help="maximum repeat period size to report (default: %(default)s)")
 
 
 def _add_filter_args(parser: argparse.ArgumentParser) -> None:
@@ -300,6 +305,12 @@ def _screen_and_write(frame: pd.DataFrame, args: argparse.Namespace,
 
 def _cmd_detect(args: argparse.Namespace) -> int:
 
+    # --------------------------------------------------------------------------- #
+    # DEBUG
+    tracemalloc.start()
+    stime = time.perf_counter()
+    # --------------------------------------------------------------------------- #
+
     # load all provided reference catalogs
     catalogs = load_catalogs(args.repeats, equivalence=_equivalence(args),
                              formats=_parse_formats(args.format))
@@ -312,6 +323,18 @@ def _cmd_detect(args: argparse.Namespace) -> int:
 
     # check novelty of TRs against catalogs
     _screen_and_write(frame, args, catalogs)
+
+    # --------------------------------------------------------------------------- #
+    # DEBUG
+    current, peak = tracemalloc.get_traced_memory()
+    etime = time.perf_counter()
+    rtime = etime - stime
+    print(f"Peak Python memory usage: {peak / (1024 * 1024):.2f} MB")
+    print(f"Runtime : {rtime:.5f}s")
+    tracemalloc.stop()
+    # --------------------------------------------------------------------------- #
+
+
     return 0
 
 
