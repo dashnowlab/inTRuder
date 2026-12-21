@@ -114,10 +114,10 @@ def _add_filter_args(parser: argparse.ArgumentParser) -> None:
              "after --exclude-motif-sizes). Leave empty to disable.",
     )
     group.add_argument(
-        "--min-repeat-coverage", type=float, default=0.0,
+        "--min-repeat-coverage", type=float, default=0.7,
         help="Minimum fraction of the insertion covered by single repeat "
              "(rep_length / insert_size). Each row is one repeat, so "
-             "coverage is not summed across repeats in the same insertion. Default: 0.0.",
+             "coverage is not summed across repeats in the same insertion. Default: 0.7.",
     )
     group.add_argument(
         "--min-purity", type=float, default=0.7,

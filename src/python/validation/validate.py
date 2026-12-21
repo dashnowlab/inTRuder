@@ -15,6 +15,7 @@ import pyarrow.dataset as ds
 from intruder.coords import to_external, to_internal
 from intruder.catalog import RepeatCatalog
 from intruder.platforms import _finalize, _is_gzip
+from intruder.cli import _tolerance
 
 
 def load_novelty_results(path: Path | str, cols: list) -> pd.DataFrame:
@@ -177,6 +178,8 @@ def run_validate(args) -> int:
 
     blocks: list[pd.DataFrame] = []
 
+    tolerance = _tolerance(args)
+
     print("Reading validation file...")
     # each pass is (validation repeats to screen against, novelty rows to screen)
     if args.within_sample: 
@@ -223,10 +226,10 @@ def run_validate(args) -> int:
         catalog = RepeatCatalog.from_frame(ref, platform="val")
         block = catalog.screen_frame(
             rows["chrom"], points.loc[rows.index], rows["motif"],
-            window=args.window, prefix="val_"
+            window=args.window, tolerance=tolerance, prefix="val_"
             )
 
-        # # reset index to match input block (screen changes them)
+        # reset index to match input block (screen changes them)
         block.index = rows.index
 
         # a chrom(contig) with none of this sample's repeats is novel, not unscreened
@@ -245,16 +248,20 @@ def run_validate(args) -> int:
     out.to_csv(args.output, sep="\t", index=False, na_rep="NA")
     # [out["novelty"] == "novel_locus"]
     # run's verdict against the validation verdict, one row per distinct call
-    calls = out.drop_duplicates(["chrom", "ins_coord", "sample", "motif"])
+    #calls = out.drop_duplicates(["chrom", "ins_coord", "sample", "motif"])
 
-    screened = calls[calls["val_novelty"] != "unscreened"]
+    screened = out[out["val_novelty"] != "unscreened"]
     print(f"[validate] output {len(out)} rows to {args.output}")
-    print(f"[validate] {len(screened)} of {len(calls)}"
-            f"unique calls screened against their own sample")
+    print(f"[validate] {len(screened)} of {len(out)} "
+            f"calls screened against their own sample")
     print(f"[validate] {(((screened['val_novelty'] == 'known') | (screened['val_novelty'] == 'novel_motif')) & (screened['novelty'] == 'novel_locus')).sum()} of {len(screened[screened['novelty'] == 'novel_locus'])} "
-          f"unique screened novel calls supported in their own sample")
+          f"creened novel calls supported by location in their own sample")
+    print(f"[validate] {((screened['val_novelty'] == 'known') & (screened['novelty'] == 'novel_locus')).sum()} of {len(screened[screened['novelty'] == 'novel_locus'])} "
+          f"screened novel calls supported by location AND motif in their own sample")
     print(f"[validate] {((screened['val_novelty'] == 'known') | (screened['val_novelty'] == 'novel_motif')).sum()} of {len(screened)} "
-        f"unique screened calls supported in their own sample")
+        f"screened calls supported by location in their own sample")
+    print(f"[validate] {(screened['val_novelty'] == 'known').sum()} of {len(screened)} "
+        f"screened calls supported by location AND motif in their own sample")
 
     return 0
 
@@ -279,6 +286,25 @@ def main() -> int:
     validate_parser = subparsers.add_parser("validate", help="screen novelty calls", parents=[common_parser])
     validate_parser.add_argument("--output", default=f"/projects/garner1@xsede.org/dashnow_lab/inTRuder/data/validation_results_{dt}.tsv")
     validate_parser.add_argument("--window", type=int, default=10)
+    validate_parser.add_argument(
+        "--max-motif-edits", type=int, default=0, metavar="N",
+        help="accept a reference motif within N edits of the query motif "
+             "(default: %(default)s, exact only)")
+    validate_parser.add_argument(
+        "--max-motif-edit-fraction", type=float, default=None, metavar="FRAC",
+        help="also accept a reference motif within FRAC x the longer motif's "
+             "length in edits, rounded down, for motifs longer than 6 bp only "
+             "(e.g. 0.1 allows 4 edits on a 47 bp motif). Shorter motifs are "
+             "unaffected. Combined with --max-motif-edits by taking the larger "
+             "budget (default: off)")
+    validate_parser.add_argument(
+        "--min-subrepeat-motif", type=int, default=None, metavar="BP",
+        help="also accept a reference motif that the query motif tiles, e.g. "
+             "ACC against ACCATC, when the tiling unit is at least BP long. "
+             "An N in either motif counts as any base while tiling, so AC "
+             "matches ACAN on its own; other "
+             "mismatches need --max-motif-edits or --max-motif-edit-fraction "
+             "(default: off)")
     validate_parser.add_argument("--within-sample", action=argparse.BooleanOptionalAction, default=True)
     validate_parser.set_defaults(func=run_validate)
     args = parser.parse_args()
